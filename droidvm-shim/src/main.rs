@@ -299,37 +299,61 @@ pub extern "C" fn shim_main(dtb: *mut u8) -> u64 {
         uart_str("SHIM: accepted\r\n");
 
         if hdr.flags & SHIM_FLAG_PROBE_EXEC != 0 {
-            // The LAST page of the window, never the first: the payload is already sitting at the
-            // bottom of it, written there by the host before the VM started, and two instructions
-            // dropped on its head would be a boot failure with a very confusing signature.
-            let p = h.parcel[h.nparcels as usize - 1];
-            uart_str("SHIM: exec probe\r\n");
-            h.exec_probe = probe_exec(p.base + p.size - 4096);
-            uart_str("SHIM: exec probe returned ");
-            uart_hex(h.exec_probe);
-            uart_str("\r\n");
+            // The LAST page of the RAM window, never the first: the payload is already sitting at
+            // the bottom of it, written there by the host before the VM started, and two
+            // instructions dropped on its head would be a boot failure with a very confusing
+            // signature. Skip NO_RAM device BAR parcels, which are mapped non-exec.
+            let mut last_ram = None;
+            for i in 0..h.nparcels as usize {
+                if h.parcel[i].reserved & SHIM_PARCEL_FLAG_NO_RAM == 0 {
+                    last_ram = Some(h.parcel[i]);
+                }
+            }
+            if let Some(p) = last_ram {
+                uart_str("SHIM: exec probe\r\n");
+                h.exec_probe = probe_exec(p.base + p.size - 4096);
+                uart_str("SHIM: exec probe returned ");
+                uart_hex(h.exec_probe);
+                uart_str("\r\n");
+            }
         }
 
         if hdr.flags & SHIM_FLAG_NO_DT_REWRITE == 0 {
-            // One window, however many parcels it arrived in. The host splits it in address
+            // One RAM window, however many parcels it arrived in. The host splits it in address
             // order, so the total is the sum -- but only if they really do join up, and a gap
-            // would put memory in /memory that nobody accepted.
+            // would put memory in /memory that nobody accepted. Non-RAM parcels (e.g. PCI BARs)
+            // are accepted into stage-2 above and skipped here so firmware does not treat them
+            // as system RAM.
+            let mut ram_base: Option<u64> = None;
             let mut total = 0u64;
             for i in 0..h.nparcels as usize {
-                if h.parcel[i].base != h.parcel[0].base + total {
-                    die(h.parcel[i].base, "the parcels do not join up")
+                let p = h.parcel[i];
+                if p.reserved & SHIM_PARCEL_FLAG_NO_RAM != 0 {
+                    continue;
                 }
-                total += h.parcel[i].size;
+                let base = match ram_base {
+                    Some(b) => b,
+                    None => {
+                        ram_base = Some(p.base);
+                        p.base
+                    }
+                };
+                if p.base != base + total {
+                    die(p.base, "the parcels do not join up")
+                }
+                total += p.size;
             }
-            if tree.set_memory_window(h.parcel[0].base, total).is_err() {
-                die(0, "could not point /memory at the window")
+            if let Some(base) = ram_base {
+                if tree.set_memory_window(base, total).is_err() {
+                    die(0, "could not point /memory at the window")
+                }
+                h.status = SHIM_STATUS_DT_DONE;
+                uart_str("SHIM: /memory now ");
+                uart_hex(base);
+                uart_str("+");
+                uart_hex(total);
+                uart_str("\r\n");
             }
-            h.status = SHIM_STATUS_DT_DONE;
-            uart_str("SHIM: /memory now ");
-            uart_hex(h.parcel[0].base);
-            uart_str("+");
-            uart_hex(total);
-            uart_str("\r\n");
         }
     }
 

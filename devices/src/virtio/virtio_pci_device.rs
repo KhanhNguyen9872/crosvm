@@ -280,6 +280,7 @@ const VIRTIO_PCI_REVISION_ID: u8 = 1;
 
 const CAPABILITIES_BAR_NUM: usize = 0;
 const SHMEM_BAR_NUM: usize = 2;
+const BOOT_FB_BAR_NUM: usize = 4;
 
 struct QueueEvent {
     event: Event,
@@ -323,6 +324,9 @@ pub struct VirtioPciDevice {
     sleep_state: Option<SleepState>,
 
     vm_control_tube: Arc<Mutex<Tube>>,
+
+    // RAM-backed PCI BAR regions (e.g. BAR 4 boot GOP framebuffer) to map into guest stage-2.
+    boot_bar_regions: Vec<(vm_memory::GuestAddress, SharedMemory)>,
 }
 
 enum SleepState {
@@ -530,6 +534,7 @@ impl VirtioPciDevice {
             ioevent_vm_memory_client,
             sleep_state: None,
             vm_control_tube: Arc::new(Mutex::new(vm_control_tube)),
+            boot_bar_regions: Vec::new(),
         })
     }
 
@@ -816,6 +821,10 @@ impl PciDevice for VirtioPciDevice {
         )
     }
 
+    fn take_boot_bar_regions(&mut self) -> Vec<(vm_memory::GuestAddress, SharedMemory)> {
+        std::mem::take(&mut self.boot_bar_regions)
+    }
+
     fn destroy_device(&mut self) {
         if let Err(e) = self.unregister_ioevents() {
             error!("error destroying {}: {:?}", &self.debug_label(), &e);
@@ -1087,11 +1096,7 @@ where
     let configs = virtio_pci_device.device.get_device_bars(address);
     let configs = if !configs.is_empty() {
         configs
-    } else {
-        let region = match virtio_pci_device.device.get_shared_memory_region() {
-            None => return Ok(Vec::new()),
-            Some(r) => r,
-        };
+    } else if let Some(region) = virtio_pci_device.device.get_shared_memory_region() {
         let config = PciBarConfiguration::new(
             SHMEM_BAR_NUM,
             region
@@ -1130,6 +1135,8 @@ where
             .set_shared_memory_mapper(vm_requester);
 
         vec![config]
+    } else {
+        Vec::new()
     };
     let mut ranges = vec![];
     for config in configs {
@@ -1167,6 +1174,61 @@ where
         virtio_pci_device
             .device
             .set_shared_memory_region(shmem_region);
+    }
+
+    if let Some(fb_size) = virtio_pci_device.device.get_boot_fb_bar_size() {
+        let fb_size = fb_size
+            .checked_next_power_of_two()
+            .expect("boot fb bar too large");
+        let fb_config = PciBarConfiguration::new(
+            BOOT_FB_BAR_NUM,
+            fb_size,
+            PciBarRegionType::Memory64BitRegion,
+            PciBarPrefetchable::Prefetchable,
+        );
+        let fb_addr = alloc_fn(
+            fb_config.size(),
+            Alloc::PciBar {
+                bus: address.bus,
+                dev: address.dev,
+                func: address.func,
+                bar: BOOT_FB_BAR_NUM as u8,
+            },
+            AllocOptions::new()
+                .prefetchable(true)
+                .align(fb_config.size()),
+        )?;
+        let fb_config = fb_config.set_address(fb_addr);
+        let _fb_bar = virtio_pci_device
+            .config_regs
+            .add_pci_bar(fb_config)
+            .map_err(|e| PciDeviceError::IoRegistrationFailed(fb_addr, e))?;
+        ranges.push(BarRange {
+            addr: fb_addr,
+            size: fb_config.size(),
+            prefetchable: true,
+        });
+        match SharedMemory::new("virtio_gpu_boot_fb", fb_config.size()) {
+            Ok(shm_vm) => match shm_vm.try_clone() {
+                Ok(shm_gpu) => {
+                    let fb_range = AddressRange::from_start_and_size(fb_addr, fb_config.size())
+                        .expect("invalid boot fb bar range");
+                    base::info!(
+                        "virtio-pci {:?}: allocated boot framebuffer BAR {} at {:#x}+{:#x}",
+                        address,
+                        BOOT_FB_BAR_NUM,
+                        fb_addr,
+                        fb_config.size(),
+                    );
+                    virtio_pci_device.device.set_boot_fb_bar(fb_range, shm_gpu);
+                    virtio_pci_device
+                        .boot_bar_regions
+                        .push((vm_memory::GuestAddress(fb_addr), shm_vm));
+                }
+                Err(e) => error!("virtio-pci: failed to clone boot fb shm: {:?}", e),
+            },
+            Err(e) => error!("virtio-pci: failed to allocate boot fb shm: {:?}", e),
+        }
     }
 
     Ok(ranges)

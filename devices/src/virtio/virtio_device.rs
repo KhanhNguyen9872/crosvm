@@ -221,6 +221,15 @@ pub trait VirtioDevice: Send {
         let _ = shmem_region;
     }
 
+    /// Optional size (power of two, >= 4 KiB) of a host-backed RAM PCI BAR for early UEFI GOP
+    /// linear framebuffer access (BAR 4 on virtio-gpu).
+    fn get_boot_fb_bar_size(&self) -> Option<u64> {
+        None
+    }
+
+    /// Provides the guest address range and SharedMemory backing of the boot framebuffer PCI BAR.
+    fn set_boot_fb_bar(&mut self, _range: AddressRange, _shm: base::SharedMemory) {}
+
     /// Queries the implementation whether a single prepared hypervisor memory mapping with explicit
     /// caching type should be setup lazily on first mapping request, or whether to dynamically
     /// setup a hypervisor mapping with every request's caching type.

@@ -205,6 +205,28 @@ pub trait Vm: Send {
         cache: MemCacheType,
     ) -> Result<MemSlot>;
 
+    /// Map a host-backed SharedMemory region into guest stage-2 at `guest_addr` before the guest
+    /// starts (e.g. a RAM-backed PCI framebuffer BAR for UEFI GOP & OS POST display handoff).
+    fn add_boot_bar_region(
+        &mut self,
+        guest_addr: GuestAddress,
+        shm: base::SharedMemory,
+    ) -> Result<()> {
+        let size = usize::try_from(shm.size()).map_err(|_| base::Error::new(libc::EINVAL))?;
+        let mapping = base::MemoryMappingBuilder::new(size)
+            .from_shared_memory(&shm)
+            .build()
+            .map_err(|_| base::Error::new(libc::EINVAL))?;
+        self.add_memory_region(
+            guest_addr,
+            Box::new(mapping),
+            false,
+            false,
+            MemCacheType::CacheCoherent,
+        )?;
+        Ok(())
+    }
+
     /// Runtime (post-boot) attach of a host-backed region at `guest_addr` into the running guest.
     /// This is the universal dynamic-memory op the transparent `VmMemoryRequest::RegisterMemory`
     /// path routes through, so gfxstream (and any component) calls add/remove exactly like upstream.

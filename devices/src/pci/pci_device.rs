@@ -365,6 +365,12 @@ pub trait PciDevice: Send + Suspendable {
         Ok(Vec::new())
     }
 
+    /// Returns any host-backed SharedMemory PCI BAR regions (e.g. virtio-gpu linear GOP
+    /// framebuffer BAR) that must be mapped into guest stage-2 before boot.
+    fn take_boot_bar_regions(&mut self) -> Vec<(vm_memory::GuestAddress, SharedMemory)> {
+        Vec::new()
+    }
+
     /// Returns the configuration of a base address register, if present.
     fn get_bar_configuration(&self, bar_num: usize) -> Option<PciBarConfiguration>;
 
@@ -760,6 +766,9 @@ impl<T: PciDevice + ?Sized> PciDevice for Box<T> {
     }
     fn allocate_device_bars(&mut self, resources: &mut SystemAllocator) -> Result<Vec<BarRange>> {
         (**self).allocate_device_bars(resources)
+    }
+    fn take_boot_bar_regions(&mut self) -> Vec<(vm_memory::GuestAddress, SharedMemory)> {
+        (**self).take_boot_bar_regions()
     }
     fn get_bar_configuration(&self, bar_num: usize) -> Option<PciBarConfiguration> {
         (**self).get_bar_configuration(bar_num)

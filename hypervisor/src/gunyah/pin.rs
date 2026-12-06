@@ -483,6 +483,41 @@ impl LongtermPin {
         }
     }
 
+    /// Ensure a small pre-boot BAR region (e.g. 16 MiB GOP framebuffer BAR) is in non-CMA
+    /// pinnable RAM before handing it to `GHSM_SHARE_BLOB`, migrating it out of CMA via
+    /// `FOLL_LONGTERM` (`io_uring`) when the reserve pool did not supply it.
+    pub fn migrate_if_needed(
+        host_addr: u64,
+        size: u64,
+        site: PinSite,
+        prep: Option<&crate::gunyah::mthp::LendPrepResult>,
+    ) -> Result<Option<LongtermPin>> {
+        if size == 0 || !pin_enabled() || !pinprobe_present() {
+            return Ok(None);
+        }
+        match probe_range(host_addr, size) {
+            Some(v) if v.bad == 0 => Ok(None),
+            Some(v) => {
+                info!(
+                    "GH-PIN[{}]: {} MB at {:#x}: {}/{} samples ({}%) in CMA/movable \
+                     (cma={} isolate={} movable={}){} -- migrating before share",
+                    site.as_str(),
+                    size >> 20,
+                    host_addr,
+                    v.bad,
+                    v.samples,
+                    bad_pct(&v),
+                    v.cma,
+                    v.isolate,
+                    v.movable,
+                    collapse_note(prep, size),
+                );
+                Self::migrate_and_hold(host_addr, size, site, prep)
+            }
+            None => Self::pin(host_addr, size, site),
+        }
+    }
+
     /// Takes the `FOLL_LONGTERM` pin for real, which migrates whatever needs migrating.
     /// Migrate the off-pool pages by pinning them, and keep the pin.
     ///

@@ -1314,6 +1314,43 @@ fn hash_frame_bytes(bytes: &[u8]) -> u64 {
 /// Linear guest-RAM framebuffer inherited from a UEFI 2D scanout across `ExitBootServices()`
 /// device reset. Polled onto scanout 0's display surface until an OS virtio-gpu driver takes over
 /// via `SET_SCANOUT` / `SET_SCANOUT_BLOB`.
+/// Host-backed RAM PCI BAR (BAR 4) used by UEFI GOP and Windows POST display handoff.
+pub struct BootFbBar {
+    pub gpa: u64,
+    pub size: usize,
+    pub mapping: base::MemoryMapping,
+    pub _shm: base::SharedMemory,
+}
+
+impl BootFbBar {
+    pub fn slice_ptr(&self, addr: GuestAddress, len: usize) -> Option<*mut u8> {
+        let off = addr.offset().checked_sub(self.gpa)?;
+        let off = usize::try_from(off).ok()?;
+        let end = off.checked_add(len)?;
+        if end > self.size {
+            return None;
+        }
+        // SAFETY: `off + len <= self.size` and `self.mapping` owns `self.size` bytes.
+        Some(unsafe { self.mapping.as_ptr().add(off) })
+    }
+}
+
+fn resolve_guest_ptr(
+    mem: &GuestMemory,
+    boot_fb_bar: Option<&BootFbBar>,
+    addr: GuestAddress,
+    len: usize,
+) -> Option<*mut u8> {
+    if let Some(bar) = boot_fb_bar {
+        if let Some(ptr) = bar.slice_ptr(addr, len) {
+            return Some(ptr);
+        }
+    }
+    mem.get_slice_at_addr(addr, len)
+        .ok()
+        .map(|s| s.as_mut_ptr())
+}
+
 struct BootFramebuffer {
     mem: GuestMemory,
     iovecs: Vec<(GuestAddress, usize)>,
@@ -1345,6 +1382,7 @@ pub struct VirtioGpu {
     /// synchronous completion the pre-fence code always had.
     pending_flip_fence: Option<base::SafeDescriptor>,
     boot_fb: Option<BootFramebuffer>,
+    boot_fb_bar: Arc<Mutex<Option<Arc<BootFbBar>>>>,
 }
 
 // Only the 2D mode is supported. Notes on `VirtioGpu` fields:
@@ -1383,12 +1421,13 @@ struct RutabagaResourceSnapshotSerializable {
 fn sglist_to_rutabaga_iovecs(
     vecs: &[(GuestAddress, usize)],
     mem: &GuestMemory,
+    boot_fb_bar: Option<&BootFbBar>,
 ) -> Result<Vec<RutabagaIovec>, ()> {
     let mut rutabaga_iovecs: Vec<RutabagaIovec> = Vec::with_capacity(vecs.len());
     for &(addr, len) in vecs {
-        let slice = mem.get_slice_at_addr(addr, len).map_err(|_| ())?;
+        let ptr = resolve_guest_ptr(mem, boot_fb_bar, addr, len).ok_or(())?;
         rutabaga_iovecs.push(RutabagaIovec {
-            base: slice.as_mut_ptr() as *mut c_void,
+            base: ptr as *mut c_void,
             len,
         });
     }
@@ -1485,8 +1524,13 @@ impl VirtioGpu {
             deferred_snapshot_load: None,
             pending_flip_fence: None,
             boot_fb: None,
+            boot_fb_bar: Arc::new(Mutex::new(None)),
             snapshot_scratch_directory,
         })
+    }
+
+    pub fn set_boot_fb_bar(&mut self, bar: Arc<Mutex<Option<Arc<BootFbBar>>>>) {
+        self.boot_fb_bar = bar;
     }
 
     /// Captures scanout 0's active 2D linear backing store before a reset so early OS boot
@@ -1519,13 +1563,14 @@ impl VirtioGpu {
         if width == 0 || height == 0 || total_bytes == 0 || total_bytes > BOOT_FB_MAX_BYTES {
             return;
         }
+        let bar = self.boot_fb_bar.lock().clone();
         let mut covered = 0usize;
         for &(addr, len) in &iovecs {
             if covered >= total_bytes {
                 break;
             }
             let take = len.min(total_bytes - covered);
-            if mem.get_slice_at_addr(addr, take).is_err() {
+            if resolve_guest_ptr(mem, bar.as_deref(), addr, take).is_none() {
                 return;
             }
             covered += take;
@@ -1571,6 +1616,7 @@ impl VirtioGpu {
     }
 
     pub fn poll_boot_framebuffer(&mut self) {
+        let bar = self.boot_fb_bar.lock().clone();
         let Some(fb) = self.boot_fb.as_mut() else {
             return;
         };
@@ -1601,14 +1647,14 @@ impl VirtioGpu {
                 break;
             }
             let take = len.min(total - dst_off);
-            let Ok(slice) = fb.mem.get_slice_at_addr(addr, take) else {
+            let Some(src_ptr) = resolve_guest_ptr(&fb.mem, bar.as_deref(), addr, take) else {
                 return;
             };
-            invalidate_dcache_range(slice.as_ptr(), take);
-            // SAFETY: `slice` covers `take` bytes of guest RAM and does not overlap `fb.staging`.
+            invalidate_dcache_range(src_ptr, take);
+            // SAFETY: `src_ptr` covers `take` bytes of guest RAM/BAR4 and does not overlap `fb.staging`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    slice.as_ptr(),
+                    src_ptr,
                     fb.staging.as_mut_ptr().add(dst_off),
                     take,
                 );
@@ -1664,6 +1710,7 @@ impl VirtioGpu {
         if self.boot_fb.is_some() {
             return;
         }
+        let bar = self.boot_fb_bar.lock().clone();
         let Some(scanout) = self.scanouts.get_mut(&0) else {
             return;
         };
@@ -1699,14 +1746,14 @@ impl VirtioGpu {
                 break;
             }
             let take = len.min(total - dst_off);
-            let Ok(slice) = mem.get_slice_at_addr(addr, take) else {
+            let Some(src_ptr) = resolve_guest_ptr(mem, bar.as_deref(), addr, take) else {
                 return;
             };
-            invalidate_dcache_range(slice.as_ptr(), take);
-            // SAFETY: `slice` covers `take` bytes of guest RAM and does not overlap `flush_staging`.
+            invalidate_dcache_range(src_ptr, take);
+            // SAFETY: `src_ptr` covers `take` bytes of guest RAM/BAR4 and does not overlap `flush_staging`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    slice.as_ptr(),
+                    src_ptr,
                     scanout.flush_staging.as_mut_ptr().add(dst_off),
                     take,
                 );
@@ -2300,7 +2347,9 @@ impl VirtioGpu {
             .get_mut(&resource_id)
             .ok_or(ErrInvalidResourceId)?;
 
-        let rutabaga_iovecs = sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?;
+        let bar = self.boot_fb_bar.lock().clone();
+        let rutabaga_iovecs =
+            sglist_to_rutabaga_iovecs(&vecs[..], mem, bar.as_deref()).map_err(|_| ErrUnspec)?;
         let retry_iovecs = rutabaga_iovecs.clone();
         match self.rutabaga.attach_backing(resource_id, rutabaga_iovecs) {
             Ok(()) => {}
@@ -2494,7 +2543,8 @@ impl VirtioGpu {
             // virglrenderer requires the iovecs to cover their size even when udmabuf already
             // wraps those same pages for display/KGSL import.
             if resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D {
-                let iovs = match sglist_to_rutabaga_iovecs(&vecs[..], mem) {
+                let bar = self.boot_fb_bar.lock().clone();
+                let iovs = match sglist_to_rutabaga_iovecs(&vecs[..], mem, bar.as_deref()) {
                     Ok(iovs) => iovs,
                     Err(_) => {
                         mem.pool_unref_iovecs(&vecs[..]);
@@ -2504,7 +2554,9 @@ impl VirtioGpu {
                 rutabaga_iovecs = Some(iovs);
             }
         } else if resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D {
-            let iovs = sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?;
+            let bar = self.boot_fb_bar.lock().clone();
+            let iovs = sglist_to_rutabaga_iovecs(&vecs[..], mem, bar.as_deref())
+                .map_err(|_| ErrUnspec)?;
             rutabaga_iovecs = Some(iovs);
         }
 

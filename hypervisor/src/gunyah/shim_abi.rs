@@ -64,6 +64,10 @@ pub const SHIM_FLAG_NO_DT_REWRITE: u32 = 1 << 0;
 /// fetch.
 pub const SHIM_FLAG_PROBE_EXEC: u32 = 1 << 1;
 
+/// Accept this parcel into stage-2 (e.g. a RAM-backed PCI framebuffer BAR) without adding it
+/// to the guest's `/memory` node. Stored in [`ShimParcel::reserved`].
+pub const SHIM_PARCEL_FLAG_NO_RAM: u32 = 1 << 0;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShimParcel {

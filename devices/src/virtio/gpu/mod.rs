@@ -1443,6 +1443,7 @@ impl Worker {
         display_params: Vec<GpuDisplayParameters>,
         display_event: Arc<AtomicBool>,
         mapper: Arc<Mutex<Option<Box<dyn SharedMemoryMapper>>>>,
+        boot_fb_bar: Arc<Mutex<Option<Arc<virtio_gpu::BootFbBar>>>>,
         event_devices: Vec<EventDevice>,
         external_blob: bool,
         fixed_blob_mapping: bool,
@@ -1482,6 +1483,7 @@ impl Worker {
             dmabuf_import_capped,
         )
         .ok_or_else(|| anyhow!("failed to build virtio gpu"))?;
+        virtio_gpu.set_boot_fb_bar(boot_fb_bar);
 
         for event_device in event_devices {
             virtio_gpu
@@ -2132,6 +2134,7 @@ pub struct Gpu {
     exit_evt_wrtube: SendTube,
     pub gpu_control_tube: Option<Tube>,
     mapper: Arc<Mutex<Option<Box<dyn SharedMemoryMapper>>>>,
+    boot_fb_bar: Arc<Mutex<Option<Arc<virtio_gpu::BootFbBar>>>>,
     resource_bridges: Option<ResourceBridges>,
     event_devices: Option<Vec<EventDevice>>,
     worker_suspend_evt: Option<Event>,
@@ -2347,6 +2350,7 @@ impl Gpu {
             exit_evt_wrtube,
             gpu_control_tube: Some(gpu_control_tube),
             mapper,
+            boot_fb_bar: Arc::new(Mutex::new(None)),
             resource_bridges: Some(ResourceBridges::new(resource_bridges)),
             event_devices: Some(event_devices),
             worker_request_sender: None,
@@ -2429,6 +2433,7 @@ impl Gpu {
             self.snapshot_scratch_directory.clone(),
             self.dmabuf_import_capped,
         )?;
+        virtio_gpu.set_boot_fb_bar(Arc::clone(&self.boot_fb_bar));
 
         for event_device in self.event_devices.take().expect("missing event_devices") {
             virtio_gpu
@@ -2495,6 +2500,7 @@ impl Gpu {
         let gpu_cgroup_path = self.gpu_cgroup_path.clone();
 
         let mapper = Arc::clone(&self.mapper);
+        let boot_fb_bar = Arc::clone(&self.boot_fb_bar);
 
         let rutabaga_builder = self.rutabaga_builder.clone();
         let rutabaga_server_descriptor = self.rutabaga_server_descriptor.as_ref().map(|d| {
@@ -2520,6 +2526,7 @@ impl Gpu {
                 display_params,
                 display_event,
                 mapper,
+                boot_fb_bar,
                 event_devices,
                 external_blob,
                 fixed_blob_mapping,
@@ -2646,6 +2653,10 @@ impl VirtioDevice for Gpu {
             if let Some(descriptor) = mapper.as_raw_descriptor() {
                 keep_rds.push(descriptor);
             }
+        }
+
+        if let Some(ref bar) = *self.boot_fb_bar.lock() {
+            keep_rds.push(bar._shm.as_raw_descriptor());
         }
 
         if let Some(ref rutabaga_server_descriptor) = self.rutabaga_server_descriptor {
@@ -2798,6 +2809,34 @@ impl VirtioDevice for Gpu {
 
     fn set_shared_memory_mapper(&mut self, mapper: Box<dyn SharedMemoryMapper>) {
         self.mapper.lock().replace(mapper);
+    }
+
+    fn get_boot_fb_bar_size(&self) -> Option<u64> {
+        if self.num_scanouts > 0 {
+            Some(16 << 20)
+        } else {
+            None
+        }
+    }
+
+    fn set_boot_fb_bar(&mut self, range: resources::AddressRange, shm: base::SharedMemory) {
+        let size = usize::try_from(shm.size()).unwrap_or(0);
+        match base::MemoryMappingBuilder::new(size)
+            .from_shared_memory(&shm)
+            .build()
+        {
+            Ok(mapping) => {
+                self.boot_fb_bar
+                    .lock()
+                    .replace(Arc::new(virtio_gpu::BootFbBar {
+                        gpa: range.start,
+                        size,
+                        mapping,
+                        _shm: shm,
+                    }));
+            }
+            Err(e) => error!("virtio-gpu: failed to mmap boot fb BAR: {:?}", e),
+        }
     }
 
     fn expose_shmem_descriptors_with_viommu(&self) -> bool {

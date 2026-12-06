@@ -403,6 +403,9 @@ pub struct GunyahVm {
     /// Long-term pins held over runtime-shared blobs between the SHARE ioctl and the guest's
     /// accept, keyed by the same label as `blob_regions`. See `pin.rs`.
     blob_pins: Arc<Mutex<BTreeMap<u32, pin::LongtermPin>>>,
+    /// Extra non-RAM boot BAR regions (e.g. virtio-gpu linear GOP framebuffer BAR) to SHARE and
+    /// hand to the boot shim alongside the guest RAM window.
+    extra_shim_parcels: Arc<Mutex<Vec<(GuestAddress, base::SharedMemory)>>>,
     routes: Arc<Mutex<HashSet<GunyahIrqRoute>>>,
     hv_cfg: crate::Config,
 }
@@ -872,6 +875,7 @@ impl GunyahVm {
             pinned_regions: Arc::new(Mutex::new(Vec::new())),
             blob_regions: Arc::new(Mutex::new(BTreeMap::new())),
             blob_pins: Arc::new(Mutex::new(BTreeMap::new())),
+            extra_shim_parcels: Arc::new(Mutex::new(Vec::new())),
             routes: Arc::new(Mutex::new(HashSet::new())),
             hv_cfg: cfg,
         })
@@ -1010,6 +1014,7 @@ impl GunyahVm {
             pinned_regions: self.pinned_regions.clone(),
             blob_regions: self.blob_regions.clone(),
             blob_pins: self.blob_pins.clone(),
+            extra_shim_parcels: self.extra_shim_parcels.clone(),
             routes: self.routes.clone(),
             hv_cfg: self.hv_cfg,
         })
@@ -1208,8 +1213,77 @@ impl GunyahVm {
                 started.elapsed(),
             );
 
+            let mut total_parcels = nparcels;
+            let extra_bars: Vec<(GuestAddress, base::SharedMemory)> =
+                std::mem::take(&mut *self.extra_shim_parcels.lock());
+            for (bar_gpa, bar_shm) in extra_bars {
+                if total_parcels >= abi::SHIM_MAX_PARCELS as u64 {
+                    base::error!(
+                        "GH-SHIM: cannot add boot BAR parcel at {:#x}; handoff parcel table full",
+                        bar_gpa.offset(),
+                    );
+                    return Err(Error::new(EINVAL));
+                }
+                let bar_size = bar_shm.size();
+                let bar_len = usize::try_from(bar_size).map_err(|_| Error::new(EINVAL))?;
+                let mapping = MemoryMappingBuilder::new(bar_len)
+                    .from_shared_memory(&bar_shm)
+                    .align(2 << 20)
+                    .build()
+                    .map_err(|e| {
+                        base::error!("GH-SHIM: cannot map boot BAR {:#x}: {:?}", bar_gpa.offset(), e);
+                        Error::new(EINVAL)
+                    })?;
+                // Populate & collapse into 2 MiB folios if reserve pool is active, or touch pages.
+                let prep = unsafe { mthp::prepare_lend_region(mapping.as_ptr(), bar_size) };
+                if !prep.populated {
+                    // SAFETY: mapping owns `bar_len` writable bytes.
+                    unsafe {
+                        std::ptr::write_bytes(mapping.as_ptr(), 0, bar_len);
+                    }
+                }
+                // Migrate the small boot BAR out of CMA if the reserve pool was already consumed
+                // by guest RAM, holding the pin across `share_blob` so `ensure_pinnable` passes.
+                let _bar_pin = pin::LongtermPin::migrate_if_needed(
+                    mapping.as_ptr() as u64,
+                    bar_size,
+                    pin::PinSite::PreBoot,
+                    Some(&prep),
+                )?;
+                let handle = self.share_blob(bar_gpa, Box::new(mapping), None, 0, false, false)?;
+                let parcel = abi::ShimParcel {
+                    handle,
+                    reserved: abi::SHIM_PARCEL_FLAG_NO_RAM,
+                    base: bar_gpa.offset(),
+                    size: bar_size,
+                };
+                let dst = ho
+                    .checked_add(core::mem::offset_of!(abi::ShimHandoff, parcel) as u64)
+                    .and_then(|a| {
+                        a.checked_add(total_parcels * core::mem::size_of::<abi::ShimParcel>() as u64)
+                    })
+                    .ok_or_else(|| Error::new(EINVAL))?;
+                // SAFETY: ShimParcel is repr(C) integer fields.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        &parcel as *const abi::ShimParcel as *const u8,
+                        core::mem::size_of::<abi::ShimParcel>(),
+                    )
+                };
+                mem.write_all_at_addr(bytes, dst)
+                    .map_err(|_| Error::new(EINVAL))?;
+                total_parcels += 1;
+                base::info!(
+                    "GH-SHIM: boot BAR {:#x}+{:#x} shared (handle={:#x}, large={} MB)",
+                    bar_gpa.offset(),
+                    bar_size,
+                    handle,
+                    prep.large_page_bytes >> 20,
+                );
+            }
+
             mem.write_obj_at_addr(
-                nparcels as u32,
+                total_parcels as u32,
                 ho.checked_add(core::mem::offset_of!(abi::ShimHandoff, nparcels) as u64)
                     .ok_or_else(|| Error::new(EINVAL))?,
             )
@@ -1638,6 +1712,7 @@ impl Vm for GunyahVm {
             pinned_regions: self.pinned_regions.clone(),
             blob_regions: self.blob_regions.clone(),
             blob_pins: self.blob_pins.clone(),
+            extra_shim_parcels: self.extra_shim_parcels.clone(),
             routes: self.routes.clone(),
             hv_cfg: self.hv_cfg,
         })
@@ -1740,6 +1815,31 @@ impl Vm for GunyahVm {
         unsafe { mthp::folio_back_range(fd.as_raw_descriptor(), offset, size) }
             .map(|_coverage| ())
             .map_err(|e| Error::new(e.raw_os_error().unwrap_or(EINVAL)))
+    }
+
+    fn add_boot_bar_region(
+        &mut self,
+        guest_addr: GuestAddress,
+        shm: base::SharedMemory,
+    ) -> Result<()> {
+        if self.hv_cfg.protection_type.shares_guest_ram() {
+            self.extra_shim_parcels.lock().push((guest_addr, shm));
+            Ok(())
+        } else {
+            let size = usize::try_from(shm.size()).map_err(|_| Error::new(EINVAL))?;
+            let mapping = MemoryMappingBuilder::new(size)
+                .from_shared_memory(&shm)
+                .build()
+                .map_err(|_| Error::new(EINVAL))?;
+            self.add_memory_region(
+                guest_addr,
+                Box::new(mapping),
+                false,
+                false,
+                MemCacheType::CacheCoherent,
+            )?;
+            Ok(())
+        }
     }
 
     fn add_memory_region(

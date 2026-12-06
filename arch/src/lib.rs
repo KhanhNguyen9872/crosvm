@@ -1210,6 +1210,16 @@ pub fn generate_pci_root(
             .register_device_capabilities()
             .map_err(DeviceRegistrationError::RegisterDeviceCapabilities)?;
 
+        for (bar_gpa, bar_shm) in device.take_boot_bar_regions() {
+            if let Err(e) = vm.add_boot_bar_region(bar_gpa, bar_shm) {
+                base::error!(
+                    "arch: failed to map boot BAR region at {:#x}: {:?}",
+                    bar_gpa.offset(),
+                    e
+                );
+            }
+        }
+
         if let Some(vcfg_base) = vcfg_base {
             let (methods, shm) = device.generate_acpi_methods();
             if !methods.is_empty() {
