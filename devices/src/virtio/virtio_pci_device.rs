@@ -1160,7 +1160,7 @@ where
                 bar: config.bar_index() as u8,
             },
             AllocOptions::new()
-                .prefetchable(config.is_prefetchable())
+                .prefetchable(config.is_prefetchable() || config.is_64bit_memory())
                 .align(config.size()),
         )?;
         let config = config.set_address(device_addr);
