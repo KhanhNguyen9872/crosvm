@@ -128,6 +128,7 @@ pub struct VirtCpufreqV2 {
     ref_counter: u64,
     deliv_counter: u64,
     perf_limited: u32,
+    desired_perf: u32,
     last_applied_util: u32,
 }
 
@@ -256,6 +257,7 @@ impl VirtCpufreqV2 {
             ref_counter: 0,
             deliv_counter: 0,
             perf_limited: 0,
+            desired_perf: pcpu_fmax,
             last_applied_util: u32::MAX,
         }
     }
@@ -335,6 +337,7 @@ impl BusDevice for VirtCpufreqV2 {
                     }
                 }
             }
+            VCPUFREQ_SET_PERF => self.desired_perf,
             VCPUFREQ_FREQTBL_LEN => self.vcpu_freq_table.len() as u32,
             VCPUFREQ_PERF_DOMAIN => self.vcpu_domain,
             VCPUFREQ_FREQTBL_RD => *self
@@ -379,6 +382,7 @@ impl BusDevice for VirtCpufreqV2 {
 
         match info.offset as u32 {
             VCPUFREQ_SET_PERF => {
+                self.desired_perf = val;
                 // On phone mode (!throttle_cpu, vCPUs pinned 1:1 to all host pCPUs):
                 // map guest kHz request directly onto the physical core's capacity so
                 // idle requests drop uclamp.min to 0 (staying cool) while max requests
