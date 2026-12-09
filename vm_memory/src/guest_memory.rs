@@ -218,6 +218,13 @@ pub enum MemoryRegionPurpose {
     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
     MediaPoolGuest,
 
+    /// DroidVM: 64 MiB linear UEFI boot framebuffer exposed via virtio-gpu PCI BAR4.
+    /// SHARE'd (not lent) at boot on protected Gunyah so UEFI GOP, Windows winload.efi,
+    /// and host virtio-gpu 2D scanout share the same pages, allowing Windows dxgkrnl to
+    /// transfer POST display ownership directly to virtio-gpu and remove BasicDisplay.
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    PciBootFramebuffer,
+
     /// PVMFW
     ProtectedFirmwareRegion,
 
@@ -228,13 +235,6 @@ pub enum MemoryRegionPurpose {
     /// Framebuffer memory shared between host and guest (not lent in protected VM mode).
     #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
     SharedFramebuffer,
-
-    /// DroidVM: 64 MiB linear UEFI boot framebuffer exposed via virtio-gpu PCI BAR4.
-    /// SHARE'd (not lent) at boot on protected Gunyah so UEFI GOP, Windows winload.efi,
-    /// and host virtio-gpu 2D scanout share the same pages, allowing Windows dxgkrnl to
-    /// transfer POST display ownership directly to virtio-gpu and remove BasicDisplay.
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-    PciBootFramebuffer,
 
     /// DroidVM: the guest's RAM in a pseudo-unprotected VM.
     ///
