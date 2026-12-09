@@ -171,6 +171,7 @@ pub fn host_accessible_windows(mem: &GuestMemory, memory_is_lent: bool) -> Vec<A
                 | MemoryRegionPurpose::SharedGuestRam
                 | MemoryRegionPurpose::ShimHandoff
                 | MemoryRegionPurpose::SharedFramebuffer
+                | MemoryRegionPurpose::PciBootFramebuffer
                 | MemoryRegionPurpose::StaticSwiotlbRegion => true,
                 _ => false,
             }

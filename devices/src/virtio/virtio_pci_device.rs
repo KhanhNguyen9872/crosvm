@@ -1092,6 +1092,12 @@ where
             None => return Ok(Vec::new()),
             Some(r) => r,
         };
+        let is_gpu = virtio_pci_device.device.device_type() == DeviceType::Gpu;
+        let shmem_prefetch = if cfg!(target_arch = "aarch64") && is_gpu {
+            PciBarPrefetchable::NotPrefetchable
+        } else {
+            PciBarPrefetchable::Prefetchable
+        };
         let config = PciBarConfiguration::new(
             SHMEM_BAR_NUM,
             region
@@ -1099,7 +1105,7 @@ where
                 .checked_next_power_of_two()
                 .expect("bar too large"),
             PciBarRegionType::Memory64BitRegion,
-            PciBarPrefetchable::Prefetchable,
+            shmem_prefetch,
         );
 
         let alloc = Alloc::PciBar {
@@ -1129,7 +1135,19 @@ where
             .device
             .set_shared_memory_mapper(vm_requester);
 
-        vec![config]
+        let mut bar_configs = vec![config];
+        #[cfg(target_arch = "aarch64")]
+        if is_gpu {
+            const BOOT_FB_BAR_NUM: usize = 4;
+            const BOOT_FB_BAR_SIZE: u64 = 64 * 1024 * 1024;
+            bar_configs.push(PciBarConfiguration::new(
+                BOOT_FB_BAR_NUM,
+                BOOT_FB_BAR_SIZE,
+                PciBarRegionType::Memory64BitRegion,
+                PciBarPrefetchable::Prefetchable,
+            ));
+        }
+        bar_configs
     };
     let mut ranges = vec![];
     for config in configs {
