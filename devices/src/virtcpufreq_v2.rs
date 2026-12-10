@@ -401,7 +401,11 @@ impl BusDevice for VirtCpufreqV2 {
                         .clamp(1, SCHED_CAPACITY_SCALE);
                         let u_scaled = (u * self.util_factor / CPUFREQ_GOV_SCALE_FACTOR_DEFAULT)
                             .clamp(1, SCHED_CAPACITY_SCALE);
-                        (u, u_scaled)
+                        // Quantize intermediate uclamp values to multiples of 32 (matching OPP
+                        // granularity) while preserving exact 0 (idle) and 1024 (max boost) to
+                        // cut redundant sched_setattr() syscalls from minor FxPPM jitter.
+                        let u_quant = ((u_scaled + 16) & !31).clamp(32, SCHED_CAPACITY_SCALE);
+                        (u, u_quant)
                     }
                 } else {
                     let u_raw = match u32::try_from(
@@ -460,10 +464,11 @@ impl BusDevice for VirtCpufreqV2 {
                     }
                 }
 
-                self.shared_domain_perf.store(util_raw, Ordering::SeqCst);
                 if !self.throttle_cpu {
+                    self.shared_domain_perf.store(util_raw, Ordering::Relaxed);
                     return;
                 }
+                self.shared_domain_perf.store(util_raw, Ordering::SeqCst);
                 let timer = self.timer.clone();
                 if self.worker.is_none() {
                     let vcpu_id = info.id;
