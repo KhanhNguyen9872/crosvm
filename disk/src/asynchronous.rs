@@ -121,17 +121,32 @@ impl<
         let mem_offsets: Vec<cros_async::MemRegion> = mem_offsets.collect();
         self.blocking_pool
             .spawn(move || {
+                let mut slices: Vec<base::VolatileSlice> = mem_offsets
+                    .into_iter()
+                    .map(|r| mem.get_volatile_slice(r).unwrap())
+                    .collect();
+                let mut idx = 0;
                 let mut size = 0;
-                for region in mem_offsets {
-                    let mem_slice = mem.get_volatile_slice(region).unwrap();
+                while idx < slices.len() {
                     let bytes_read = inner_clone
-                        .read_at_volatile(mem_slice, file_offset)
+                        .read_vectored_at_volatile(&slices[idx..], file_offset)
                         .map_err(Error::ReadingData)?;
-                    size += bytes_read;
-                    if bytes_read < mem_slice.size() {
+                    if bytes_read == 0 {
                         break;
                     }
+                    size += bytes_read;
                     file_offset += bytes_read as u64;
+                    let mut rem = bytes_read;
+                    while idx < slices.len() && rem > 0 {
+                        let slen = slices[idx].size();
+                        if rem >= slen {
+                            rem -= slen;
+                            idx += 1;
+                        } else {
+                            slices[idx] = slices[idx].offset(rem).unwrap();
+                            rem = 0;
+                        }
+                    }
                 }
                 Ok(size)
             })
@@ -148,17 +163,32 @@ impl<
         let mem_offsets: Vec<cros_async::MemRegion> = mem_offsets.collect();
         self.blocking_pool
             .spawn(move || {
+                let mut slices: Vec<base::VolatileSlice> = mem_offsets
+                    .into_iter()
+                    .map(|r| mem.get_volatile_slice(r).unwrap())
+                    .collect();
+                let mut idx = 0;
                 let mut size = 0;
-                for region in mem_offsets {
-                    let mem_slice = mem.get_volatile_slice(region).unwrap();
+                while idx < slices.len() {
                     let bytes_written = inner_clone
-                        .write_at_volatile(mem_slice, file_offset)
+                        .write_vectored_at_volatile(&slices[idx..], file_offset)
                         .map_err(Error::ReadingData)?;
-                    size += bytes_written;
-                    if bytes_written < mem_slice.size() {
+                    if bytes_written == 0 {
                         break;
                     }
+                    size += bytes_written;
                     file_offset += bytes_written as u64;
+                    let mut rem = bytes_written;
+                    while idx < slices.len() && rem > 0 {
+                        let slen = slices[idx].size();
+                        if rem >= slen {
+                            rem -= slen;
+                            idx += 1;
+                        } else {
+                            slices[idx] = slices[idx].offset(rem).unwrap();
+                            rem = 0;
+                        }
+                    }
                 }
                 Ok(size)
             })

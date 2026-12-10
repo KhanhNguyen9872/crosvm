@@ -647,6 +647,114 @@ enum ReadExtent {
     },
 }
 
+struct WriteExtent {
+    buf_off: usize,
+    host_off: u64,
+    len: usize,
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn fadvise_dontneed(file: &File, offset: u64, len: u64) {
+    // Drop clean host page-cache pages for qcow2 data so guest disk I/O is not
+    // double-cached in both Windows RAM and Android Linux page cache.
+    // SAFETY: posix_fadvise is a pure advisory syscall on an open file descriptor.
+    unsafe {
+        let _ = libc::posix_fadvise(
+            file.as_raw_descriptor(),
+            offset as libc::off_t,
+            len as libc::off_t,
+            libc::POSIX_FADV_DONTNEED,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+fn fadvise_dontneed(_file: &File, _offset: u64, _len: u64) {}
+
+fn collect_sub_slices<'a>(
+    bufs: &[VolatileSlice<'a>],
+    start: usize,
+    len: usize,
+) -> Vec<VolatileSlice<'a>> {
+    let mut out = Vec::with_capacity(4);
+    let mut skip = start;
+    let mut rem = len;
+    for &b in bufs {
+        let bsize = b.size();
+        if skip >= bsize {
+            skip -= bsize;
+            continue;
+        }
+        let avail = bsize - skip;
+        let take = min(avail, rem);
+        out.push(b.get_slice(skip, take).unwrap());
+        skip = 0;
+        rem -= take;
+        if rem == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn read_exact_vectored(
+    file: &File,
+    mut sub: Vec<VolatileSlice<'_>>,
+    mut host_off: u64,
+) -> io::Result<()> {
+    let mut idx = 0;
+    while idx < sub.len() {
+        match file.read_vectored_at_volatile(&sub[idx..], host_off) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(mut n) => {
+                host_off += n as u64;
+                while idx < sub.len() && n > 0 {
+                    let slen = sub[idx].size();
+                    if n >= slen {
+                        n -= slen;
+                        idx += 1;
+                    } else {
+                        sub[idx] = sub[idx].offset(n).unwrap();
+                        n = 0;
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_vectored(
+    file: &File,
+    mut sub: Vec<VolatileSlice<'_>>,
+    mut host_off: u64,
+) -> io::Result<()> {
+    let mut idx = 0;
+    while idx < sub.len() {
+        match file.write_vectored_at_volatile(&sub[idx..], host_off) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(mut n) => {
+                host_off += n as u64;
+                while idx < sub.len() && n > 0 {
+                    let slen = sub[idx].size();
+                    if n >= slen {
+                        n -= slen;
+                        idx += 1;
+                    } else {
+                        sub[idx] = sub[idx].offset(n).unwrap();
+                        n = 0;
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 // How the data for a guest cluster is stored in the qcow file.
 enum ClusterData {
@@ -2076,10 +2184,13 @@ impl QcowFileInner {
         meta_flushed |= self.refcounts.flush_blocks(&mut self.raw_file)?;
         // Sync only when data or metadata changed; use fdatasync when file length did not grow
         // to avoid expensive full filesystem metadata checkpoints on Android UFS storage.
+        let mut did_sync = false;
         if self.file_grew {
             self.raw_file.file_mut().sync_all()?;
+            did_sync = true;
         } else if self.dirty_data || meta_flushed {
             self.raw_file.file_mut().sync_data()?;
+            did_sync = true;
         }
         self.dirty_data = false;
         self.file_grew = false;
@@ -2105,6 +2216,7 @@ impl QcowFileInner {
         sync_required |= self.refcounts.flush_table(&mut self.raw_file)?;
         if sync_required {
             self.raw_file.file_mut().sync_data()?;
+            did_sync = true;
         }
 
         // The synced metadata no longer references the storage of freed compressed clusters, so
@@ -2113,6 +2225,11 @@ impl QcowFileInner {
         let cluster_size = self.raw_file.cluster_size();
         for host in std::mem::take(&mut self.punch_clusters) {
             let _ = self.raw_file.file().punch_hole(host, cluster_size);
+        }
+        if did_sync {
+            // Reclaim clean Android host page cache once data is durable; L1/L2 metadata
+            // remains hot inside crosvm's own in-memory caches.
+            fadvise_dontneed(self.raw_file.file(), 0, 0);
         }
         Ok(())
     }
@@ -2424,6 +2541,9 @@ impl FileReadWriteAtVolatile for QcowFile {
                 } => {
                     let sub_slice = slice.get_slice(slice_off, len).unwrap();
                     self.io_file.read_exact_at_volatile(sub_slice, host_off)?;
+                    if len >= 128 * 1024 {
+                        fadvise_dontneed(&self.io_file, host_off, len as u64);
+                    }
                 }
                 ReadExtent::Zero { slice_off, len } => {
                     let sub_slice = slice.get_slice(slice_off, len).unwrap();
@@ -2434,18 +2554,181 @@ impl FileReadWriteAtVolatile for QcowFile {
         Ok(read_count)
     }
 
+    fn read_vectored_at_volatile(
+        &self,
+        bufs: &[VolatileSlice],
+        offset: u64,
+    ) -> io::Result<usize> {
+        if bufs.is_empty() {
+            return Ok(0);
+        }
+        if bufs.len() == 1 {
+            return self.read_at_volatile(bufs[0], offset);
+        }
+        let total_len: usize = bufs.iter().map(|b| b.size()).sum();
+        if total_len == 0 {
+            return Ok(0);
+        }
+
+        let _io_guard = self.io_lock.read().unwrap();
+        let (read_count, extents) = {
+            let mut inner = self.inner.lock();
+            if inner.backing_file.is_some() {
+                drop(inner);
+                drop(_io_guard);
+                let mut total = 0;
+                let mut off = offset;
+                for &b in bufs {
+                    let n = self.read_at_volatile(b, off)?;
+                    total += n;
+                    off += n as u64;
+                    if n < b.size() {
+                        break;
+                    }
+                }
+                return Ok(total);
+            }
+
+            let read_count = inner.limit_range_file(offset, total_len);
+            let mut extents: Vec<ReadExtent> = Vec::with_capacity(4);
+            let mut nread: usize = 0;
+            let mut has_compressed = false;
+            while nread < read_count {
+                let curr_addr = offset + nread as u64;
+                let count = inner.limit_range_cluster(curr_addr, read_count - nread);
+                match inner.file_offset_read(curr_addr)? {
+                    ClusterData::Plain(host_off) => {
+                        if let Some(ReadExtent::Disk {
+                            host_off: prev_host,
+                            len: prev_len,
+                            ..
+                        }) = extents.last_mut()
+                        {
+                            if *prev_host + *prev_len as u64 == host_off {
+                                *prev_len += count;
+                                nread += count;
+                                continue;
+                            }
+                        }
+                        extents.push(ReadExtent::Disk {
+                            slice_off: nread,
+                            host_off,
+                            len: count,
+                        });
+                    }
+                    ClusterData::Unallocated | ClusterData::Zero => {
+                        if let Some(ReadExtent::Zero { len: prev_len, .. }) = extents.last_mut() {
+                            *prev_len += count;
+                            nread += count;
+                            continue;
+                        }
+                        extents.push(ReadExtent::Zero {
+                            slice_off: nread,
+                            len: count,
+                        });
+                    }
+                    ClusterData::Compressed(_) => {
+                        has_compressed = true;
+                        break;
+                    }
+                }
+                nread += count;
+            }
+
+            if has_compressed {
+                drop(inner);
+                drop(_io_guard);
+                let mut total = 0;
+                let mut off = offset;
+                for &b in bufs {
+                    let n = self.read_at_volatile(b, off)?;
+                    total += n;
+                    off += n as u64;
+                    if n < b.size() {
+                        break;
+                    }
+                }
+                return Ok(total);
+            }
+
+            (read_count, extents)
+        };
+
+        // Mutex is released: issue coalesced preadv() syscalls concurrently across threads.
+        for extent in extents {
+            match extent {
+                ReadExtent::Disk {
+                    slice_off,
+                    host_off,
+                    len,
+                } => {
+                    let sub = collect_sub_slices(bufs, slice_off, len);
+                    read_exact_vectored(&self.io_file, sub, host_off)?;
+                    if len >= 128 * 1024 {
+                        fadvise_dontneed(&self.io_file, host_off, len as u64);
+                    }
+                }
+                ReadExtent::Zero { slice_off, len } => {
+                    for s in collect_sub_slices(bufs, slice_off, len) {
+                        s.write_bytes(0);
+                    }
+                }
+            }
+        }
+        Ok(read_count)
+    }
+
     fn write_at_volatile(&self, slice: VolatileSlice, offset: u64) -> io::Result<usize> {
+        self.write_vectored_at_volatile(&[slice], offset)
+    }
+
+    fn write_vectored_at_volatile(
+        &self,
+        bufs: &[VolatileSlice],
+        offset: u64,
+    ) -> io::Result<usize> {
+        if bufs.is_empty() {
+            return Ok(0);
+        }
+        let total_len: usize = bufs.iter().map(|b| b.size()).sum();
+        if total_len == 0 {
+            return Ok(0);
+        }
+
         let _io_guard = self.io_lock.write().unwrap();
         let mut inner = self.inner.lock();
-        inner.write_cb(
-            offset,
-            slice.size(),
-            true,
-            |file, offset, raw_offset, count| {
-                let sub_slice = slice.get_slice(offset, count).unwrap();
-                file.write_all_at_volatile(sub_slice, raw_offset)
-            },
-        )
+        let write_count = inner.limit_range_file(offset, total_len);
+        if write_count == 0 {
+            return Ok(0);
+        }
+        inner.dirty_data = true;
+
+        let mut extents: Vec<WriteExtent> = Vec::with_capacity(4);
+        let mut nwritten: usize = 0;
+        while nwritten < write_count {
+            let curr_addr = offset + nwritten as u64;
+            let count = inner.limit_range_cluster(curr_addr, write_count - nwritten);
+            let host_off = inner.file_offset_write(curr_addr, count)?;
+            if let Some(prev) = extents.last_mut() {
+                if prev.host_off + prev.len as u64 == host_off {
+                    prev.len += count;
+                    nwritten += count;
+                    continue;
+                }
+            }
+            extents.push(WriteExtent {
+                buf_off: nwritten,
+                host_off,
+                len: count,
+            });
+            nwritten += count;
+        }
+
+        for extent in extents {
+            let sub = collect_sub_slices(bufs, extent.buf_off, extent.len);
+            write_all_vectored(inner.raw_file.file(), sub, extent.host_off)?;
+        }
+        Ok(write_count)
     }
 }
 
