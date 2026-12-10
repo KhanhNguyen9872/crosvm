@@ -1720,10 +1720,6 @@ impl Worker {
         // might be handled first instead of the other way around.  In practice, the cursor queue
         // isn't used so this isn't a huge issue.
 
-        // Poll consumer attachment state while idle so reopening the DroidVM display Activity
-        // immediately re-presents the active scanout onto the newly attached SurfaceView instead
-        // of staying black until the idle guest OS happens to issue another RESOURCE_FLUSH.
-        const CONSUMER_POLL_INTERVAL: Duration = Duration::from_millis(100);
         let (mut last_has_consumer, mut last_consumer_gen) =
             self.state.virtio_gpu.display_consumer_state();
 
@@ -1731,17 +1727,21 @@ impl Worker {
             // A pending flip fence bounds the wait: its fd wakes us the moment the display is
             // done, and the deadline turns a fence that never fires into a bounded hiccup
             // instead of a frozen guest compositor.
-            let wait_timeout = match self.state.next_flip_fence_deadline() {
-                Some(deadline) => deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(CONSUMER_POLL_INTERVAL)
-                    .max(Duration::from_millis(1)),
-                None => CONSUMER_POLL_INTERVAL,
+            let events = match self.state.next_flip_fence_deadline() {
+                Some(deadline) => {
+                    let timeout = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .max(Duration::from_millis(1));
+                    event_manager
+                        .wait_ctx
+                        .wait_timeout(timeout)
+                        .context("failed polling for gpu worker events")?
+                }
+                None => event_manager
+                    .wait_ctx
+                    .wait()
+                    .context("failed polling for gpu worker events")?,
             };
-            let events = event_manager
-                .wait_ctx
-                .wait_timeout(wait_timeout)
-                .context("failed polling for gpu worker events")?;
 
             let mut signal_used_cursor = false;
             let mut signal_used_ctrl = false;

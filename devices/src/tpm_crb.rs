@@ -408,6 +408,24 @@ pub fn default_tpm_state_path() -> PathBuf {
     PathBuf::from("/data/local/tmp/crosvm_tpm2.state")
 }
 
+/// Read the architectural minimum data-cache line size in bytes from `CTR_EL0.DminLine`
+/// (bits `[19:16]` encode `log2(words)`, where a word is 4 bytes).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn dcache_line_size() -> usize {
+    let ctr: u64;
+    // SAFETY: `CTR_EL0` is readable at EL0 on Linux/Android ARM64 (SCTLR_EL1.UCT=1).
+    unsafe {
+        core::arch::asm!(
+            "mrs {0}, ctr_el0",
+            out(reg) ctr,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let dmin_line = ((ctr >> 16) & 0xf) as u32;
+    4usize << dmin_line
+}
+
 /// Flush and invalidate host data-cache lines covering a Gunyah-shared RAM page so
 /// non-cacheable guest (`MmMapIoSpaceEx(..., PAGE_NOCACHE)`) writes/reads stay coherent.
 #[inline]
@@ -416,7 +434,8 @@ fn cache_clean_invalidate(ptr: *const u8, len: usize) {
     // SAFETY: `dc civac` is permitted at EL0 on Linux/Android ARM64 (SCTLR_EL1.UCI=1) and
     // `ptr..ptr+len` is a valid readable/writable mapping obtained from `GuestMemory`.
     unsafe {
-        let start = (ptr as usize) & !63usize;
+        let line = dcache_line_size();
+        let start = (ptr as usize) & !(line - 1);
         let end = (ptr as usize).saturating_add(len);
         let mut addr = start;
         while addr < end {
@@ -425,7 +444,7 @@ fn cache_clean_invalidate(ptr: *const u8, len: usize) {
                 in(reg) addr,
                 options(nostack, preserves_flags),
             );
-            addr += 64;
+            addr += line;
         }
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     }
@@ -443,8 +462,12 @@ pub struct TpmCrb {
 }
 
 impl TpmCrb {
-    pub fn new(base_addr: u64, shared_buf: Option<(GuestMemory, GuestAddress)>) -> Self {
-        let state_path = default_tpm_state_path();
+    pub fn new(
+        base_addr: u64,
+        shared_buf: Option<(GuestMemory, GuestAddress)>,
+        state_path: Option<PathBuf>,
+    ) -> Self {
+        let state_path = state_path.unwrap_or_else(default_tpm_state_path);
         let backend = tpms_backend::Backend::new(state_path);
         let mut dev = TpmCrb {
             base_addr,

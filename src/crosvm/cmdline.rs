@@ -2588,6 +2588,12 @@ pub struct RunCommand {
     pub swiotlb: Option<u64>,
 
     #[argh(option, arg_name = "PATH")]
+    #[serde(skip)]
+    #[merge(strategy = overwrite_option)]
+    /// explicit path for persistent TPM 2.0 CRB NVRAM state
+    pub tpm2_state_path: Option<PathBuf>,
+
+    #[argh(option, arg_name = "PATH")]
     #[serde(skip)] // TODO(b/255223604)
     #[merge(strategy = append)]
     /// path to a socket from where to read switch input events and write status updates to
@@ -3310,6 +3316,8 @@ impl TryFrom<RunCommand> for super::config::Config {
             cfg.no_pmu = cmd.no_pmu.unwrap_or_default();
             cfg.swiotlb = cmd.swiotlb;
         }
+
+        cfg.tpm2_state_path = cmd.tpm2_state_path;
 
         cfg.hugepages = cmd.hugepages.unwrap_or_default();
         // The new `--prepare-lend-mthp-mode` selects the LEND strategy. The old

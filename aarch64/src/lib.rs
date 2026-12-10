@@ -228,6 +228,13 @@ const AARCH64_MBI_FRAME_SIZE: u64 = 0x1000;
 // TCG PC Client TPM 2.0 CRB MMIO region (4 KiB page; Control Area at +0x40, data buffer +0x80..).
 pub(crate) const AARCH64_TPM_CRB_ADDR: u64 = 0x8000;
 pub(crate) const AARCH64_TPM_CRB_SIZE: u64 = 0x1000;
+
+// Ensure `ShimHandoff` at offset 0 of the shared handoff region can never overlap the Start Method 8
+// TPM 2.0 CRB page placed at `TPM_CRB_SHARED_OFFSET`.
+const _: () = assert!(
+    std::mem::size_of::<hypervisor::gunyah_shim_abi::ShimHandoff>()
+        <= devices::tpm_crb::TPM_CRB_SHARED_OFFSET as usize
+);
 // The GPIO controller gets one 4k page
 const AARCH64_GPIO_SIZE: u64 = 0x1000;
 // The GPIO controller uses a fixed high SPI (like the vmwdt) so it does not
@@ -1495,6 +1502,14 @@ impl arch::LinuxArch for AArch64 {
             .into_iter()
             .map(|(dev, jail_orig)| (dev.into_pci_device().unwrap(), jail_orig))
             .collect();
+        let pci_boot_fb = mem
+            .regions()
+            .find(|r| r.options.purpose == MemoryRegionPurpose::PciBootFramebuffer)
+            .map(|r| (r.guest_addr.offset(), r.size as u64));
+        if let Some((fb_gpa, fb_size)) = pci_boot_fb {
+            system_allocator.set_pci_boot_framebuffer(fb_gpa, fb_size);
+        }
+
         let (pci, pci_irqs, mut pid_debug_label_map, _amls, _gpe_scope_amls) =
             arch::generate_pci_root(
                 pci_devices,
@@ -1605,8 +1620,9 @@ impl arch::LinuxArch for AArch64 {
             .regions()
             .find(|r| r.options.purpose == MemoryRegionPurpose::ShimHandoff)
             .and_then(|r| {
-                if r.size as u64 >= 0x2000 {
-                    Some((mem.clone(), r.guest_addr.unchecked_add(0x1000)))
+                let off = devices::tpm_crb::TPM_CRB_SHARED_OFFSET;
+                if r.size as u64 >= off + AARCH64_TPM_CRB_SIZE {
+                    Some((mem.clone(), r.guest_addr.unchecked_add(off)))
                 } else {
                     None
                 }
@@ -1620,6 +1636,7 @@ impl arch::LinuxArch for AArch64 {
             _vm_evt_wrtube,
             vmwdt_control_tube,
             tpm_shared_buf,
+            components.tpm2_state_path.take(),
         )?;
 
         let pflash_cfg = if let Some(pflash_image) = components.pflash_image.take() {
@@ -1818,11 +1835,6 @@ impl arch::LinuxArch for AArch64 {
                 prefetchable,
             }));
         };
-
-        let pci_boot_fb = mem
-            .regions()
-            .find(|r| r.options.purpose == MemoryRegionPurpose::PciBootFramebuffer)
-            .map(|r| (r.guest_addr.offset(), r.size as u64));
 
         add_pci_ranges(
             system_allocator.mmio_allocator(MmioType::Low),
@@ -2590,6 +2602,7 @@ impl AArch64 {
         vm_evt_wrtube: &SendTube,
         vmwdt_request_tube: Tube,
         tpm_shared_buf: Option<(GuestMemory, GuestAddress)>,
+        tpm2_state_path: Option<std::path::PathBuf>,
     ) -> Result<Arc<Mutex<devices::pl061::Pl061>>> {
         let rtc_evt = devices::IrqEdgeEvent::new().map_err(Error::CreateEvent)?;
         let rtc = devices::pl030::Pl030::new(rtc_evt.try_clone().map_err(Error::CloneEvent)?);
@@ -2640,7 +2653,7 @@ impl AArch64 {
         .expect("failed to add pmreset device");
 
         // TPM 2.0 CRB MMIO / Start Method 8 shared-RAM doorbell device (backed on Android by embedded libtpms).
-        let tpm_crb = devices::TpmCrb::new(AARCH64_TPM_CRB_ADDR, tpm_shared_buf);
+        let tpm_crb = devices::TpmCrb::new(AARCH64_TPM_CRB_ADDR, tpm_shared_buf, tpm2_state_path);
         bus.insert(
             Arc::new(Mutex::new(tpm_crb)),
             AARCH64_TPM_CRB_ADDR,
